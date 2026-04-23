@@ -1,0 +1,278 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Actividad 3 – DevOps – Humberto Tijerina Alanis (al03003396)
+  VPC con subred pública y privada, EC2 de administración (pública) y
+  EC2 de servicio (privada). Desplegar una vez con Environment=dev y
+  otra vez con Environment=prod para crear los dos ambientes independientes.
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Parámetros
+# ──────────────────────────────────────────────────────────────────────────────
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, prod]
+    Description: "Ambiente a desplegar: dev (Desarrollo) o prod (Producción)"
+
+  Matricula:
+    Type: String
+    Default: al03003396
+    Description: Matrícula del alumno (se incluye en el nombre de todos los recursos)
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Par de claves SSH para acceder a las instancias EC2
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: AMI a usar (por defecto Amazon Linux 2, última versión disponible)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Mapas de configuración por ambiente
+# ──────────────────────────────────────────────────────────────────────────────
+Mappings:
+  EnvConfig:
+    dev:
+      VpcCidr: "10.0.0.0/16"
+      PubCidr: "10.0.1.0/24"
+      PrivCidr: "10.0.2.0/24"
+      EnvTag: "Development"
+    prod:
+      VpcCidr: "10.1.0.0/16"
+      PubCidr: "10.1.1.0/24"
+      PrivCidr: "10.1.2.0/24"
+      EnvTag: "Production"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Recursos
+# ──────────────────────────────────────────────────────────────────────────────
+Resources:
+  # ── VPC ────────────────────────────────────────────────────────────────────
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !FindInMap [EnvConfig, !Ref Environment, VpcCidr]
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "vpc-${Environment}-${Matricula}"
+        - Key: Environment
+          Value: !FindInMap [EnvConfig, !Ref Environment, EnvTag]
+        - Key: Owner
+          Value: !Ref Matricula
+
+  # ── Internet Gateway ────────────────────────────────────────────────────────
+  IGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "igw-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref IGW
+
+  # ── Subnets ─────────────────────────────────────────────────────────────────
+  SubnetPublica:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !FindInMap [EnvConfig, !Ref Environment, PubCidr]
+      MapPublicIpOnLaunch: true # Las instancias en esta subred reciben IP pública
+      Tags:
+        - Key: Name
+          Value: !Sub "subnet-pub-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  SubnetPrivada:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !FindInMap [EnvConfig, !Ref Environment, PrivCidr]
+      MapPublicIpOnLaunch: false # Las instancias aquí NO reciben IP pública
+      Tags:
+        - Key: Name
+          Value: !Sub "subnet-priv-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  # ── Tablas de rutas ─────────────────────────────────────────────────────────
+  # Subred pública: tiene ruta hacia el Internet Gateway
+  RTPublica:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "rt-pub-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref RTPublica
+      DestinationCidrBlock: "0.0.0.0/0"
+      GatewayId: !Ref IGW
+
+  AsocRTPublica:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublica
+      RouteTableId: !Ref RTPublica
+
+  # Subred privada: SIN ruta a Internet (tráfico solo dentro de la VPC)
+  RTPrivada:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "rt-priv-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  AsocRTPrivada:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPrivada
+      RouteTableId: !Ref RTPrivada
+
+  # ── Security Groups ─────────────────────────────────────────────────────────
+  # SG para la EC2 pública (administración): permite SSH desde Internet
+  SGAdmin:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sec-admin-${Environment}-${Matricula}"
+      GroupDescription: "SSH desde Internet hacia la EC2 de administracion"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: "0.0.0.0/0"
+          Description: "SSH desde Internet"
+      Tags:
+        - Key: Name
+          Value: !Sub "sec-admin-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  # SG para la EC2 privada (servicio): permite SSH SOLO desde SGAdmin
+  SGApp:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sec-app-${Environment}-${Matricula}"
+      GroupDescription: "SSH exclusivamente desde la EC2 de administracion"
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref SGAdmin
+          Description: "SSH solo desde sec-admin"
+      Tags:
+        - Key: Name
+          Value: !Sub "sec-app-${Environment}-${Matricula}"
+        - Key: Owner
+          Value: !Ref Matricula
+
+  # ── Instancias EC2 ──────────────────────────────────────────────────────────
+  # EC2 pública (administración / bastion)
+  EC2Admin:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t2.micro
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetPublica
+      IamInstanceProfile: LabInstanceProfile
+      SecurityGroupIds:
+        - !Ref SGAdmin
+      UserData:
+        # Instala python3 y boto3 automáticamente al lanzar la instancia
+        Fn::Base64: |
+          #!/bin/bash
+          yum update -y
+          yum install -y python3 python3-pip
+          pip3 install boto3
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-admin-${Matricula}"
+        - Key: Environment
+          Value: !FindInMap [EnvConfig, !Ref Environment, EnvTag]
+        - Key: Owner
+          Value: !Ref Matricula
+        - Key: Role
+          Value: admin
+
+  # EC2 privada (servicio interno) — sin IP pública
+  EC2App:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t2.micro
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetPrivada
+      SecurityGroupIds:
+        - !Ref SGApp
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-app-${Matricula}"
+        - Key: Environment
+          Value: !FindInMap [EnvConfig, !Ref Environment, EnvTag]
+        - Key: Owner
+          Value: !Ref Matricula
+        - Key: Role
+          Value: app
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Outputs
+# ──────────────────────────────────────────────────────────────────────────────
+Outputs:
+  VpcId:
+    Description: ID de la VPC creada
+    Value: !Ref VPC
+
+  SubredPublicaId:
+    Description: ID de la subred pública
+    Value: !Ref SubnetPublica
+
+  SubredPrivadaId:
+    Description: ID de la subred privada
+    Value: !Ref SubnetPrivada
+
+  EC2AdminId:
+    Description: ID de la EC2 de administración (pública)
+    Value: !Ref EC2Admin
+
+  EC2AdminPublicIP:
+    Description: IP pública de la EC2 de administración
+    Value: !GetAtt EC2Admin.PublicIp
+
+  EC2AppId:
+    Description: ID de la EC2 de servicio (privada)
+    Value: !Ref EC2App
+
+  EC2AppPrivateIP:
+    Description: IP privada de la EC2 de servicio
+    Value: !GetAtt EC2App.PrivateIp
+
+  ComandoSSHAdmin:
+    Description: Comando para conectarse a la EC2 de administración
+    Value: !Sub "ssh -i <tu-key>.pem ec2-user@${EC2Admin.PublicIp}"
+
+  ComandoSSHApp:
+    Description: >
+      Comando para conectarse a la EC2 privada DESDE la EC2 de administración
+      (ejecutar dentro de ec2-admin)
+    Value: !Sub "ssh -i <tu-key>.pem ec2-user@${EC2App.PrivateIp}"
